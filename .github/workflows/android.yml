@@ -29,6 +29,19 @@ jobs:
             "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0" > /dev/null
           fi
 
+      - name: Download TFLite Object Detection model
+        run: |
+          mkdir -p app/src/main/assets /tmp/tfmodel
+          curl -fSL "https://storage.googleapis.com/download.tensorflow.org/models/tflite/coco_ssd_mobilenet_v1_1.0_quant_2018_06_29.zip" -o /tmp/model.zip
+          unzip -oq /tmp/model.zip -d /tmp/tfmodel
+          MODEL_FILE=$(find /tmp/tfmodel -name '*.tflite' | head -n 1)
+          LABEL_FILE=$(find /tmp/tfmodel -name 'labelmap.txt' | head -n 1)
+          test -n "$MODEL_FILE" && test -n "$LABEL_FILE"
+          cp "$MODEL_FILE" app/src/main/assets/detect.tflite
+          cp "$LABEL_FILE" app/src/main/assets/labelmap.txt
+          rm -rf /tmp/model.zip /tmp/tfmodel
+          ls -lh app/src/main/assets
+
       - name: Install Gradle 8.7
         run: |
           curl -sSL https://services.gradle.org/distributions/gradle-8.7-bin.zip -o gradle.zip

@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.hardware.Sensor
 import android.hardware.SensorEvent
@@ -35,6 +36,7 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.Settings
+import android.util.Range
 import android.util.Size
 import android.view.Gravity
 import android.view.MotionEvent
@@ -64,6 +66,14 @@ class MainActivity : Activity(), SensorEventListener {
         const val ANALYSIS_WIDTH = 160
     }
 
+    private data class CamInfo(
+        val id: String,
+        val normFocal: Float,
+        val zoomRange: Range<Float>?,
+        val maxDigitalZoom: Float,
+        val physicalIds: Set<String>
+    )
+
     private lateinit var previewArea: FrameLayout
     private lateinit var previewFrame: FrameLayout
     private lateinit var textureView: TextureView
@@ -71,13 +81,13 @@ class MainActivity : Activity(), SensorEventListener {
     private lateinit var statusText: TextView
     private lateinit var btnStopAlarm: Button
     private lateinit var btnArm: Button
-    private lateinit var btnSwitchCam: Button
     private lateinit var btnDnd: Button
     private lateinit var switchNight: Switch
     private lateinit var switchDim: Switch
     private lateinit var labelSensitivity: TextView
     private lateinit var labelDebounce: TextView
     private lateinit var labelGyro: TextView
+    private val zoomButtons = linkedMapOf<String, Button>()
 
     private lateinit var cameraManager: CameraManager
     private lateinit var sensorManager: SensorManager
@@ -88,10 +98,19 @@ class MainActivity : Activity(), SensorEventListener {
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
 
-    private val backCameraIds = mutableListOf<String>()
-    private var currentCameraIndex = 0
+    private val backCameras = mutableListOf<CamInfo>()
+    private var wideCam: CamInfo? = null
+    private var ultrawideCam: CamInfo? = null
+    private var activeCamId: String? = null
+    private var selectedPresetLabel = "1x"
+    private var currentZoomRatio = 1.0f
+
+    @Volatile
     private var cameraDevice: CameraDevice? = null
+    @Volatile
+    private var activeCharacteristics: CameraCharacteristics? = null
     private var captureSession: CameraCaptureSession? = null
+    private var previewRequestBuilder: CaptureRequest.Builder? = null
     private var previewSize = Size(1280, 720)
     private var sensorOrientation = 90
 
@@ -200,8 +219,8 @@ class MainActivity : Activity(), SensorEventListener {
         previewFrame.addView(
             overlayView,
             FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.MATCH_PARENT
             )
         )
         previewArea.addView(
@@ -220,7 +239,7 @@ class MainActivity : Activity(), SensorEventListener {
         statusText = TextView(this).apply {
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.parseColor("#1F1F1F"))
-            textSize = 13f
+            textSize = 12f
             setPadding(dp(12), dp(8), dp(12), dp(8))
             text = "Pregătit — poziționează chenarul peste camionul din față"
         }
@@ -280,12 +299,11 @@ class MainActivity : Activity(), SensorEventListener {
                 if (armed) disarm("Dezarmat") else arm()
             }
         }
-        btnSwitchCam = Button(this).apply {
-            text = "Cam 1/${max(1, backCameraIds.size)}"
-            setOnClickListener { switchCamera() }
-        }
         btnDnd = Button(this).apply {
-            text = "DND"
+            textSize = 12f
+            maxLines = 2
+            minHeight = dp(48)
+            setPadding(dp(8), dp(6), dp(8), dp(6))
             setOnClickListener {
                 try {
                     startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
@@ -293,10 +311,32 @@ class MainActivity : Activity(), SensorEventListener {
                 }
             }
         }
-        btnRow.addView(btnArm, LinearLayout.LayoutParams(0, dp(48), 1.4f).apply { marginEnd = dp(6) })
-        btnRow.addView(btnSwitchCam, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(6) })
-        btnRow.addView(btnDnd, LinearLayout.LayoutParams(0, dp(48), 1f))
+        btnRow.addView(btnArm, LinearLayout.LayoutParams(0, dp(50), 1.6f).apply { marginEnd = dp(6) })
+        btnRow.addView(btnDnd, LinearLayout.LayoutParams(0, dp(50), 1f))
         controls.addView(btnRow)
+
+        val zoomRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(6), 0, dp(2))
+        }
+        val presets = listOf("0.6x" to 0.6f, "1x" to 1.0f, "3x" to 3.0f, "5x" to 5.0f)
+        presets.forEachIndexed { idx, (label, ratio) ->
+            val btn = Button(this).apply {
+                text = label
+                textSize = 13f
+                setPadding(0, 0, 0, 0)
+                setOnClickListener { switchPreset(label, ratio) }
+            }
+            zoomButtons[label] = btn
+            zoomRow.addView(
+                btn,
+                LinearLayout.LayoutParams(0, dp(42), 1f).apply {
+                    if (idx < presets.lastIndex) marginEnd = dp(6)
+                }
+            )
+        }
+        controls.addView(zoomRow)
+        updateZoomButtonStyles()
 
         val switchRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -443,26 +483,167 @@ class MainActivity : Activity(), SensorEventListener {
         btnDnd.text = if (notificationManager.isNotificationPolicyAccessGranted) "DND: OK" else "Permite DND"
     }
 
-    private fun loadBackCameras() {
-        backCameraIds.clear()
-        try {
-            for (id in cameraManager.cameraIdList) {
-                val chars = cameraManager.getCameraCharacteristics(id)
-                if (chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK) {
-                    backCameraIds.add(id)
-                }
+    private fun updateZoomButtonStyles() {
+        for ((label, btn) in zoomButtons) {
+            if (label == selectedPresetLabel) {
+                btn.setBackgroundColor(Color.parseColor("#00E676"))
+                btn.setTextColor(Color.BLACK)
+            } else {
+                btn.setBackgroundColor(Color.parseColor("#333333"))
+                btn.setTextColor(Color.WHITE)
             }
-        } catch (_: CameraAccessException) {
         }
     }
 
-    private fun switchCamera() {
-        if (backCameraIds.size <= 1) return
-        if (armed) disarm("Cameră schimbată — rearmează")
-        currentCameraIndex = (currentCameraIndex + 1) % backCameraIds.size
-        btnSwitchCam.text = "Cam ${currentCameraIndex + 1}/${backCameraIds.size}"
-        closeCamera()
-        openCamera()
+    private fun loadBackCameras() {
+        backCameras.clear()
+        try {
+            for (id in cameraManager.cameraIdList) {
+                val chars = cameraManager.getCameraCharacteristics(id)
+                if (chars.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) {
+                    continue
+                }
+                val sensorSize = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+                val focals = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                val normFocal = if (sensorSize != null && sensorSize.width > 0f && focals != null && focals.isNotEmpty()) {
+                    focals[0] / sensorSize.width
+                } else {
+                    0f
+                }
+                val zoomRange = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+                } else {
+                    null
+                }
+                val maxDigital = (chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1.0f)
+                    .coerceAtLeast(1.0f)
+                val physIds = chars.physicalCameraIds.toSet()
+                backCameras.add(CamInfo(id, normFocal, zoomRange, maxDigital, physIds))
+            }
+        } catch (_: CameraAccessException) {
+        }
+
+        val withFocal = backCameras.filter { it.normFocal > 0f }
+        wideCam = when {
+            withFocal.size == 2 -> withFocal.maxByOrNull { it.normFocal }
+            withFocal.size >= 3 -> withFocal.minByOrNull { abs(it.normFocal - 0.64f) }
+            withFocal.size == 1 -> withFocal.first()
+            else -> backCameras.firstOrNull { it.id == "0" } ?: backCameras.firstOrNull()
+        }
+        val wf = wideCam?.normFocal ?: 0f
+        ultrawideCam = if (wf > 0f) {
+            withFocal.filter { it.id != wideCam?.id && it.normFocal < wf * 0.85f }
+                .minByOrNull { it.normFocal }
+        } else {
+            backCameras.firstOrNull { it.id != wideCam?.id }
+        }
+        activeCamId = wideCam?.id ?: backCameras.firstOrNull()?.id
+    }
+
+    private fun findDedicatedCamera(targetRatio: Float): CamInfo? {
+        val wf = wideCam?.normFocal ?: 0f
+        if (wf <= 0f) return null
+        val range = if (targetRatio < 4f) 2.2f..3.8f else 4.0f..6.5f
+        return backCameras
+            .filter { it.id != wideCam?.id && it.normFocal > 0f && (it.normFocal / wf) in range }
+            .minByOrNull { abs((it.normFocal / wf) - targetRatio) }
+    }
+
+    private fun switchPreset(label: String, ratio: Float) {
+        if (backCameras.isEmpty()) return
+        if (armed) disarm("Zoom schimbat — rearmează")
+        selectedPresetLabel = label
+        updateZoomButtonStyles()
+
+        val targetPair: Pair<CamInfo, Float> = when (label) {
+            "0.6x" -> {
+                val wc = wideCam
+                val uw = ultrawideCam
+                if (wc?.zoomRange != null && wc.zoomRange.lower <= 0.65f) {
+                    wc to 0.6f
+                } else if (uw != null) {
+                    uw to 1.0f
+                } else {
+                    (wc ?: backCameras.first()) to 0.6f
+                }
+            }
+            "1x" -> (wideCam ?: backCameras.first()) to 1.0f
+            else -> {
+                val dedicated = findDedicatedCamera(ratio)
+                if (dedicated != null) {
+                    dedicated to 1.0f
+                } else {
+                    (wideCam ?: backCameras.first()) to ratio
+                }
+            }
+        }
+
+        val targetCam = targetPair.first
+        currentZoomRatio = targetPair.second
+
+        if (targetCam.id == activeCamId && cameraDevice != null && captureSession != null) {
+            updateRepeatingZoom()
+        } else {
+            activeCamId = targetCam.id
+            closeCamera()
+            if (hasCameraPermission() && textureView.isAvailable) {
+                openCamera()
+            }
+        }
+    }
+
+    private fun applyZoomToBuilder(
+        builder: CaptureRequest.Builder,
+        targetRatio: Float,
+        chars: CameraCharacteristics
+    ): Float {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val range = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+            if (range != null) {
+                val clamped = targetRatio.coerceIn(range.lower, range.upper)
+                builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, clamped)
+                return clamped
+            }
+        }
+        val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return 1.0f
+        val maxDigital = (chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1.0f)
+            .coerceAtLeast(1.0f)
+        val clamped = targetRatio.coerceIn(1.0f, maxDigital)
+        val cropW = (activeArray.width() / clamped).toInt().coerceAtLeast(1)
+        val cropH = (activeArray.height() / clamped).toInt().coerceAtLeast(1)
+        val left = activeArray.left + (activeArray.width() - cropW) / 2
+        val top = activeArray.top + (activeArray.height() - cropH) / 2
+        builder.set(CaptureRequest.SCALER_CROP_REGION, Rect(left, top, left + cropW, top + cropH))
+        return clamped
+    }
+
+    private fun buildCamStatus(applied: Float, chars: CameraCharacteristics): String {
+        val camId = activeCamId ?: "?"
+        val rangeText = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+                ?.let { "%.1f-%.1fx".format(it.lower, it.upper) }
+        } else {
+            null
+        } ?: "1.0-%.1fx".format((chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f))
+        val phys = chars.physicalCameraIds
+        val physText = if (phys.isEmpty()) "-" else phys.sorted().joinToString(",")
+        return "Cam $camId | Zoom %.1fx (lim %s) | phys: %s".format(applied, rangeText, physText)
+    }
+
+    private fun updateRepeatingZoom() {
+        val session = captureSession ?: return
+        val builder = previewRequestBuilder ?: return
+        val chars = activeCharacteristics ?: return
+        val handler = cameraHandler ?: return
+        val applied = applyZoomToBuilder(builder, currentZoomRatio, chars)
+        try {
+            session.setRepeatingRequest(builder.build(), null, handler)
+            if (!armed && !alarmActive) {
+                statusText.text = buildCamStatus(applied, chars)
+            }
+        } catch (_: CameraAccessException) {
+        } catch (_: IllegalStateException) {
+        }
     }
 
     private fun startCameraThread() {
@@ -482,11 +663,13 @@ class MainActivity : Activity(), SensorEventListener {
     }
 
     private fun openCamera() {
-        if (!hasCameraPermission() || backCameraIds.isEmpty()) return
+        if (!hasCameraPermission() || backCameras.isEmpty()) return
         if (cameraDevice != null) return
-        val camId = backCameraIds[currentCameraIndex]
+        val camId = activeCamId ?: wideCam?.id ?: backCameras.first().id
+        activeCamId = camId
         try {
             val chars = cameraManager.getCameraCharacteristics(camId)
+            activeCharacteristics = chars
             sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
             val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             val sizes = map?.getOutputSizes(SurfaceTexture::class.java) ?: emptyArray()
@@ -501,12 +684,12 @@ class MainActivity : Activity(), SensorEventListener {
 
                 override fun onDisconnected(camera: CameraDevice) {
                     camera.close()
-                    cameraDevice = null
+                    if (cameraDevice === camera) cameraDevice = null
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
                     camera.close()
-                    cameraDevice = null
+                    if (cameraDevice === camera) cameraDevice = null
                     runOnUiThread {
                         statusText.text = "Eroare cameră (cod $error)"
                     }
@@ -555,9 +738,15 @@ class MainActivity : Activity(), SensorEventListener {
         val st = textureView.surfaceTexture ?: return
         st.setDefaultBufferSize(previewSize.width, previewSize.height)
         val surface = Surface(st)
+        val chars = activeCharacteristics ?: try {
+            cameraManager.getCameraCharacteristics(device.id)
+        } catch (_: CameraAccessException) {
+            return
+        }
         try {
             val requestBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
             requestBuilder.addTarget(surface)
+            val applied = applyZoomToBuilder(requestBuilder, currentZoomRatio, chars)
 
             val outputConfig = OutputConfiguration(surface)
             val sessionConfig = SessionConfiguration(
@@ -566,11 +755,16 @@ class MainActivity : Activity(), SensorEventListener {
                 mainExecutor,
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(session: CameraCaptureSession) {
-                        if (cameraDevice == null) return
+                        if (cameraDevice !== device) return
                         captureSession = session
+                        previewRequestBuilder = requestBuilder
                         try {
                             session.setRepeatingRequest(requestBuilder.build(), null, cameraHandler)
+                            if (!armed && !alarmActive) {
+                                statusText.text = buildCamStatus(applied, chars)
+                            }
                         } catch (_: CameraAccessException) {
+                        } catch (_: IllegalStateException) {
                         }
                     }
 
@@ -581,10 +775,12 @@ class MainActivity : Activity(), SensorEventListener {
             )
             device.createCaptureSession(sessionConfig)
         } catch (_: CameraAccessException) {
+        } catch (_: IllegalStateException) {
         }
     }
 
     private fun closeCamera() {
+        previewRequestBuilder = null
         try {
             captureSession?.close()
         } catch (_: Exception) {
@@ -595,6 +791,7 @@ class MainActivity : Activity(), SensorEventListener {
         } catch (_: Exception) {
         }
         cameraDevice = null
+        activeCharacteristics = null
     }
 
     override fun onSensorChanged(event: SensorEvent) {
